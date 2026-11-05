@@ -229,11 +229,13 @@ double transfer_entropy_wrapper(py::array_t<double, py::array::c_style> x_obj,
   if (tau < 1 || m < 1 || lag < 1) {
     throw std::invalid_argument("tau must be >= 1, m >= 1 and lag >= 1");
   }
-  int i_start = (m - 1) * lag;
-  int Nt = N - tau - i_start;
-  if (Nt <= 0) {
+  // 64-bit: (m-1)*lag and N-tau-i_start overflow int for huge m, lag or tau
+  if (embedding_length(N, tau, m, lag) <= 0) {
     throw std::runtime_error("Not enough data points for the given tau, m, and lag.");
   }
+  check_history_dim(m, dy);
+  int i_start = (m - 1) * lag;   // < N now, so these fit in int
+  int Nt = N - tau - i_start;
   // Y history
   int dy_past = m * dy;
   std::vector<double> y_past_data((size_t)Nt * dy_past);
@@ -396,18 +398,41 @@ py::array_t<double> transfer_entropy_causal_map_wrapper(
   py::array_t<double> TE_map({N,N});
   py::buffer_info info_out = TE_map.request();
   double *TE = static_cast<double*>(info_out.ptr);
-  // History
+  // History.  Pairs whose embedding does not fit in Nt samples are NaN; the
+  // lengths are computed in 64 bits so huge m, lag or tau cannot wrap around.
+  int min_tau = std::numeric_limits<int>::max();
+  for (int i = 0; i < N; i++) min_tau = std::min(min_tau, tau_arr[i]);
+  long long max_Neff = (N > 0) ? embedding_length(Nt, min_tau, m, lag) : 0;
+  if (max_Neff <= 0) {   // no pair has enough data (and m may be absurdly large)
+    std::fill(TE, TE + (size_t)N * N, std::numeric_limits<double>::quiet_NaN());
+    return TE_map;
+  }
+  check_history_dim(m, dx);
   int dx_past = m * dx;
-  int i_start = (m-1) * lag;
+  int i_start = (m-1) * lag;   // < Nt now, so these fit in int
   // main loop
   OmpThreadGuard omp_guard(n_threads);
+  // Per-thread work buffers, sized for the longest pair and allocated here, outside
+  // the parallel region, so that std::bad_alloc reaches Python as MemoryError.
+  const int n_bufs = omp_get_max_threads();
+  std::vector<std::vector<double>> xj_past_bufs(n_bufs), xs_bufs(n_bufs);
+  std::vector<std::vector<int>>    idx_bufs(n_bufs);
+  for (int b = 0; b < n_bufs; b++) {
+    xj_past_bufs[b].resize((size_t)max_Neff * dx_past);
+    if (trial > 0) {
+      xs_bufs[b].resize((size_t)max_Neff * dx);
+      idx_bufs[b].resize((size_t)max_Neff);
+    }
+  }
+  OmpExceptionGuard omp_exc;
   #pragma omp parallel
   {
-    std::vector<double> xj_past_data((size_t)Nt * dx_past);
-    std::vector<double> xs_data((size_t)Nt * dx);
-    std::vector<int> idx(Nt);
+    const int tid = omp_get_thread_num();
+    std::vector<double>& xj_past_data = xj_past_bufs[tid];
+    std::vector<double>& xs_data      = xs_bufs[tid];
+    std::vector<int>&    idx          = idx_bufs[tid];
     #pragma omp for schedule(dynamic)
-    for (int j = 0; j < N; j++) {
+    for (int j = 0; j < N; j++) omp_exc.run([&] {
       double *xj = X + (size_t)j * Nt * dx;
       for (int i = 0; i < N; i++) {
         size_t ji = (size_t)j * N + i;
@@ -416,11 +441,12 @@ py::array_t<double> transfer_entropy_causal_map_wrapper(
           continue;
         }
         int tau = tau_arr[i];
-        int Neff = Nt - tau - i_start;
-        if (Neff <= 0) {
+        long long Neff_ll = embedding_length(Nt, tau, m, lag);
+        if (Neff_ll <= 0) {
           TE[ji] = std::numeric_limits<double>::quiet_NaN();
           continue;
         }
+        int Neff = static_cast<int>(Neff_ll);   // <= max_Neff
         // Target History
         double *xj_past = xj_past_data.data();
         for (int n = 0; n < Neff; ++n) {
@@ -460,8 +486,9 @@ py::array_t<double> transfer_entropy_causal_map_wrapper(
         }
         TE[ji] = (TE_val - TEs) / (tau * dt);
       }
-    }
+    });
   }
+  omp_exc.rethrow();
   return TE_map;
 }
 

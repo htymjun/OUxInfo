@@ -328,8 +328,9 @@ py::object information_flow_causal_map_wrapper(
     }
     my_kd_tree_t<double>* const no_kd = nullptr;
 
+    OmpExceptionGuard omp_exc;   // exceptions -> Python, not std::terminate
     #pragma omp parallel for schedule(dynamic)
-    for (py::ssize_t p = 0; p < num_pairs; ++p) {
+    for (py::ssize_t p = 0; p < num_pairs; ++p) omp_exc.run([&] {
       int j = pairs[p].first;
       int i = pairs[p].second;
       double* xi = X + (size_t)i * Nt;
@@ -338,7 +339,7 @@ py::object information_flow_causal_map_wrapper(
       if (Neff <= 0) {
         IF[j*N+i] = IF[i*N+j] = dI[j*N+i] = dI[i*N+j] =
           Leak[j*N+i] = Leak[i*N+j] = std::numeric_limits<double>::quiet_NaN();
-        continue;
+        return;
       }
 
       double I_ij    = mi_with_prebuilt_x(xi, xj,       k, 1, 1, Neff, &sa_vars[i],     no_kd);
@@ -355,11 +356,13 @@ py::object information_flow_causal_map_wrapper(
       IF[i*N+j]   = if_ij;
       dI[j*N+i]   = dI[i*N+j]   = di_val;
       Leak[j*N+i] = Leak[i*N+j] = leak_val;
-    }
+    });
+    omp_exc.rethrow();
   } else {
     // dx > 1: general path using mutual_info (builds all marginals per call)
+    OmpExceptionGuard omp_exc;   // exceptions -> Python, not std::terminate
     #pragma omp parallel for schedule(dynamic)
-    for (py::ssize_t p = 0; p < num_pairs; ++p) {
+    for (py::ssize_t p = 0; p < num_pairs; ++p) omp_exc.run([&] {
       int j = pairs[p].first;
       int i = pairs[p].second;
 
@@ -373,7 +376,7 @@ py::object information_flow_causal_map_wrapper(
       if (Neff_i <= 0 || Neff_j <= 0) {
         IF[j*N+i] = IF[i*N+j] = dI[j*N+i] = dI[i*N+j] =
           std::numeric_limits<double>::quiet_NaN();
-        continue;
+        return;
       }
 
       double I_i = mutual_info(&xi, &xj, k, dx, dx, Neff_i);
@@ -391,7 +394,8 @@ py::object information_flow_causal_map_wrapper(
       double *xj_s  = xj + tau_i * dx;
       double Ilag_xy = mutual_info(&xi_s, &xj_s, k, dx, dx, Neff_i);
       dI[j*N+i] = dI[i*N+j] = (Ilag_xy - I_i) / (tau_i * dt);
-    }
+    });
+    omp_exc.rethrow();
 
     // Leak: computed after IF and dI are fully written
     #pragma omp parallel for schedule(dynamic)
@@ -488,8 +492,9 @@ py::object information_flow_causal_map_mask_wrapper(
 
   OmpThreadGuard omp_guard(n_threads);
   const py::ssize_t num_pairs = static_cast<py::ssize_t>(pairs.size());
+  OmpExceptionGuard omp_exc;   // exceptions -> Python, not std::terminate
   #pragma omp parallel for schedule(dynamic)
-  for (py::ssize_t p = 0; p < num_pairs; ++p) {
+  for (py::ssize_t p = 0; p < num_pairs; ++p) omp_exc.run([&] {
     int a = pairs[p].first;
     int b = pairs[p].second;
     double* xa = X + (size_t)a * Nt;
@@ -498,7 +503,7 @@ py::object information_flow_causal_map_mask_wrapper(
     if (Neff <= 0) {
       IF[a*Nx+b] = IF[b*Nx+a] = dI[a*Nx+b] = dI[b*Nx+a] =
         Leak[a*Nx+b] = Leak[b*Nx+a] = std::numeric_limits<double>::quiet_NaN();
-      continue;
+      return;
     }
 
     double I_ab    = mi_with_prebuilt_x(xb, xa,       k, 1, 1, Neff, &sa_vars[b],     no_kd);
@@ -515,7 +520,8 @@ py::object information_flow_causal_map_mask_wrapper(
     IF[b*Nx+a]   = if_ba;
     dI[a*Nx+b]   = dI[b*Nx+a]   = di_val;
     Leak[a*Nx+b] = Leak[b*Nx+a] = leak_val;
-  }
+  });
+  omp_exc.rethrow();
 
   return py::make_tuple(IF_map, Leak_map, dI_map);
 }
@@ -563,8 +569,9 @@ py::array_t<double> information_flow_only_causal_map_wrapper(
     IF[v*N+v] = std::numeric_limits<double>::quiet_NaN();
 
   OmpThreadGuard omp_guard(n_threads);
+  OmpExceptionGuard omp_exc;   // exceptions -> Python, not std::terminate
   #pragma omp parallel for schedule(dynamic)
-  for (py::ssize_t p = 0; p < num_pairs; ++p) {
+  for (py::ssize_t p = 0; p < num_pairs; ++p) omp_exc.run([&] {
     int j = pairs[p].first;
     int i = pairs[p].second;
 
@@ -577,7 +584,7 @@ py::array_t<double> information_flow_only_causal_map_wrapper(
 
     if (Neff_i <= 0 || Neff_j <= 0) {
       IF[j*N+i] = IF[i*N+j] = std::numeric_limits<double>::quiet_NaN();
-      continue;
+      return;
     }
 
     double I_i = mutual_info(&xi, &xj, k, dx, dx, Neff_i);
@@ -590,7 +597,8 @@ py::array_t<double> information_flow_only_causal_map_wrapper(
     double *yj    = xi + tau_j * dx;
     double Ilag_ij = mutual_info(&xj, &yj, k, dx, dx, Neff_j);
     IF[i*N+j] = (Ilag_ij - I_j) / (tau_j * dt);
-  }
+  });
+  omp_exc.rethrow();
 
   return IF_map;
 }
@@ -668,8 +676,9 @@ py::array_t<double> information_flow_only_causal_map_mask_wrapper(
 
   OmpThreadGuard omp_guard(n_threads);
   const py::ssize_t num_pairs = static_cast<py::ssize_t>(pairs.size());
+  OmpExceptionGuard omp_exc;   // exceptions -> Python, not std::terminate
   #pragma omp parallel for schedule(dynamic)
-  for (py::ssize_t p = 0; p < num_pairs; ++p) {
+  for (py::ssize_t p = 0; p < num_pairs; ++p) omp_exc.run([&] {
     int a = pairs[p].first;
     int b = pairs[p].second;
 
@@ -680,7 +689,7 @@ py::array_t<double> information_flow_only_causal_map_mask_wrapper(
 
     if (Neff <= 0) {
       IF[a*Nx+b] = IF[b*Nx+a] = std::numeric_limits<double>::quiet_NaN();
-      continue;
+      return;
     }
 
     double I_ab    = mi_with_prebuilt_x(xb, xa,       k, 1, 1, Neff, &sa_vars[b], no_kd);
@@ -688,7 +697,8 @@ py::array_t<double> information_flow_only_causal_map_mask_wrapper(
     double Ilag_ba = mi_with_prebuilt_x(xa, xb + tau, k, 1, 1, Neff, &sa_vars[a], no_kd);
     IF[a*Nx+b] = (Ilag_ab - I_ab) / (tau * dt);
     IF[b*Nx+a] = (Ilag_ba - I_ab) / (tau * dt);
-  }
+  });
+  omp_exc.rethrow();
 
   return IF_map;
 }
@@ -792,16 +802,18 @@ py::object information_flow_causal_map_cond_wrapper(
   for (int v = 0; v < Nx; ++v)
     if (used[v]) used_vars.push_back(v);
   const int num_used = static_cast<int>(used_vars.size());
+  OmpExceptionGuard omp_exc;   // exceptions -> Python, not std::terminate
   #pragma omp parallel for schedule(dynamic)
-  for (int u = 0; u < num_used; ++u) {
+  for (int u = 0; u < num_used; ++u) omp_exc.run([&] {
     int v = used_vars[u];
     const double* xv = X + (size_t)v * Nt * dx;
     sA[v].build({{xv, dx}, {Z, dz}}, Neff);
     sB[v].build({{xv + (size_t)tau * dx, dx}, {Z, dz}}, Neff);
-  }
+  });
+  omp_exc.rethrow();
 
   #pragma omp parallel for schedule(dynamic)
-  for (py::ssize_t p = 0; p < num_pairs; ++p) {
+  for (py::ssize_t p = 0; p < num_pairs; ++p) omp_exc.run([&] {
     int a = pairs[p].first;
     int b = pairs[p].second;
 
@@ -819,7 +831,8 @@ py::object information_flow_causal_map_cond_wrapper(
       dI[a*Nx+b]   = dI[b*Nx+a]   = di_val;
       Leak[a*Nx+b] = Leak[b*Nx+a] = di_val - if_ab - if_ba;
     }
-  }
+  });
+  omp_exc.rethrow();
 
   if (full) return py::make_tuple(IF_map, Leak_map, dI_map);
   return IF_map;

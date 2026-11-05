@@ -13,6 +13,8 @@
 #include <string>
 #include <cstring>
 #include <cstdint>
+#include <atomic>
+#include <exception>
 #include <omp.h>
 
 
@@ -58,6 +60,44 @@ struct OmpThreadGuard {
   OmpThreadGuard(const OmpThreadGuard&) = delete;
   OmpThreadGuard& operator=(const OmpThreadGuard&) = delete;
 };
+
+// An exception escaping an OpenMP parallel region calls std::terminate and kills the
+// Python process.  Wrap each iteration in run(); the first exception is stored, later
+// iterations are skipped, and rethrow() (called after the region) raises it to Python,
+// e.g. std::bad_alloc becomes MemoryError.
+class OmpExceptionGuard {
+  std::exception_ptr first_ = nullptr;
+  std::atomic<bool>  failed_{false};
+public:
+  template <typename F>
+  void run(F&& f) noexcept {
+    if (failed_.load(std::memory_order_relaxed)) return;
+    try {
+      f();
+    } catch (...) {
+      #pragma omp critical(ouxinfo_omp_exception_guard)
+      {
+        if (!first_) first_ = std::current_exception();
+      }
+      failed_.store(true, std::memory_order_relaxed);
+    }
+  }
+  void rethrow() const { if (first_) std::rethrow_exception(first_); }
+};
+
+// Delay embedding with m points spaced lag apart and prediction horizon tau needs the
+// samples t - (m-1)*lag .. t + tau.  Returns the number of usable time steps
+// N - tau - (m-1)*lag computed in 64 bits, so huge m, lag or tau cannot wrap around
+// to a positive count (which would index far outside the input).  <= 0 = not enough data.
+inline long long embedding_length(long long N, long long tau, long long m, long long lag) {
+  return N - tau - (m - 1) * lag;   // m, lag, tau are ints >= 1: no 64-bit overflow
+}
+
+// The history block of m delays of a dim-dimensional variable is indexed with int.
+inline void check_history_dim(long long m, long long dim) {
+  if (m * dim > std::numeric_limits<int>::max())
+    throw std::invalid_argument("m * dim is too large");
+}
 
 
 // ============================================================
