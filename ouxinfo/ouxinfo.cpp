@@ -469,8 +469,15 @@ py::array_t<double> transfer_entropy_causal_map_wrapper(
 
 // ============================================================
 // pybind11 module
+//
+// mod_gil_not_used: on a free-threaded interpreter (python3.13t, 3.14t)
+// importing _core keeps the GIL disabled. This is safe because the module
+// has no mutable global state: every call works on its own buffers, the
+// k-d trees and sorted arrays are local to the call, OpenMP thread counts
+// (OmpThreadGuard) are per calling thread, and no Python object is touched
+// inside an OpenMP region. On a regular (GIL) interpreter it has no effect.
 // ============================================================
-PYBIND11_MODULE(_core, m) {
+PYBIND11_MODULE(_core, m, py::mod_gil_not_used()) {
   m.doc() = "High-performance Shannon entropy and information-theoretic estimators (C++ backend).";
 
   py::options options;
