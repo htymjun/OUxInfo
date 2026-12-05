@@ -234,6 +234,19 @@ struct SortedArray1D {
     while (hi > lo && !(std::abs(vals[hi-1] - v) < eps)) --hi;
   }
 
+  // Count points with |vals[j] - v| <= h (boundary included), excluding self.
+  // Used by the KSG type-2 estimator, whose marginal counts include the boundary.
+  int countLE(T v, T h, int self) const {
+    const int n = (int)vals.size();
+    int lo = (int)(std::lower_bound(vals.begin(), vals.end(), v - h) - vals.begin());
+    int hi = (int)(std::upper_bound(vals.begin(), vals.end(), v + h) - vals.begin());
+    while (lo > 0 && std::abs(vals[lo-1] - v) <= h) --lo;
+    while (lo < n && !(std::abs(vals[lo] - v) <= h)) ++lo;
+    while (hi < n && std::abs(vals[hi] - v) <= h) ++hi;
+    while (hi > lo && !(std::abs(vals[hi-1] - v) <= h)) --hi;
+    return hi - lo - 1;  // -1 excludes self
+  }
+
   // Count points strictly within radius of v, excluding self (original index = self).
   int countStrict(T v, T eps, int self) const {
     int lo, hi;
@@ -564,4 +577,168 @@ T conditional_mutual_info(T **x_ptr, T **y_ptr, T **z_ptr, int k, int dx, int dy
   if (valid_pts > 0)
     I = digamma(k) + sum_psi_nZ/valid_pts - sum_psi_nXZ/valid_pts - sum_psi_nYZ/valid_pts;
   return I;
+}
+
+
+// ============================================================
+// Symmetric eigendecomposition by the cyclic Jacobi method (small d x d matrices).
+// A (row-major, overwritten) and V (row-major, columns = eigenvectors) have d*d entries.
+// ============================================================
+template<typename T>
+void jacobi_eigenvectors(T* A, T* V, int d) {
+  for (int i = 0; i < d; i++)
+    for (int j = 0; j < d; j++) V[i*d+j] = (i == j) ? T(1) : T(0);
+  T scale = 0;
+  for (int i = 0; i < d*d; i++) scale += A[i]*A[i];
+  if (!(scale > 0)) return;
+  for (int sweep = 0; sweep < 60; sweep++) {
+    T off = 0;
+    for (int p = 0; p < d; p++)
+      for (int q = p+1; q < d; q++) off += A[p*d+q]*A[p*d+q];
+    if (off <= T(1e-30) * scale) break;
+    for (int p = 0; p < d; p++) {
+      for (int q = p+1; q < d; q++) {
+        const T apq = A[p*d+q];
+        if (apq == T(0)) continue;
+        const T theta = (A[q*d+q] - A[p*d+p]) / (2*apq);
+        const T t = (theta >= 0 ? T(1) : T(-1)) / (std::abs(theta) + std::sqrt(theta*theta + 1));
+        const T c = 1 / std::sqrt(t*t + 1), s = t*c;
+        for (int r = 0; r < d; r++) {           // A <- A J  (columns p, q)
+          const T arp = A[r*d+p], arq = A[r*d+q];
+          A[r*d+p] = c*arp - s*arq;
+          A[r*d+q] = s*arp + c*arq;
+        }
+        for (int r = 0; r < d; r++) {           // A <- J^T A  (rows p, q)
+          const T apr = A[p*d+r], aqr = A[q*d+r];
+          A[p*d+r] = c*apr - s*aqr;
+          A[q*d+r] = s*apr + c*aqr;
+        }
+        for (int r = 0; r < d; r++) {           // V <- V J
+          const T vrp = V[r*d+p], vrq = V[r*d+q];
+          V[r*d+p] = c*vrp - s*vrq;
+          V[r*d+q] = s*vrp + c*vrq;
+        }
+      }
+    }
+  }
+}
+
+
+// ============================================================
+// Mutual information (total correlation) with the Local Nonuniformity Correction
+// (Gao, Ver Steeg & Galstyan, AISTATS 2015, Algorithm 1).
+//
+// X is (N, d), row-major; every column is one scalar variable and the estimate is
+// I(x_1 : ... : x_d) = sum_j H(x_j) - H(x).
+//
+// Base estimator: KSG type 2 (Eq. 15),
+//   I_KSG = (d-1) psi(N) + psi(k) - (d-1)/k - < sum_j psi(n_j(i)) >,
+// with h_j(i) the largest |x_mj - x_ij| over the k nearest neighbours m of i (Chebyshev)
+// and n_j(i) the number of samples m != i with |x_mj - x_ij| <= h_j(i).
+//
+// Correction (Eq. 17): PCA of the k neighbour offsets about x_i (mean set to x_i);
+// V_bar(i) = prod_l max_m |(x_m - x_i) . v_l|, V(i) = prod_j h_j(i) (both half widths).
+// LNC_i = log(V_bar/V) if V_bar/V < alpha, else 0;  I_LNC = I_KSG - < LNC_i >.
+// alpha = 0 switches the correction off (I_LNC = I_KSG).
+//
+// Points whose k-th neighbour distance is 0 (duplicates) are left out of the averages.
+// Points with a zero half width or a zero PCA width are not corrected.
+// ksg_out (KSG estimate) and frac_out (fraction of averaged points that were corrected)
+// may be null.
+// ============================================================
+template<typename T>
+T mutual_info_lnc(const T* X, int N, int d, int k, T alpha, T* ksg_out = nullptr,
+                  T* frac_out = nullptr) {
+  const T nan = std::numeric_limits<T>::quiet_NaN();
+  if (ksg_out) *ksg_out = nan;
+  if (frac_out) *frac_out = nan;
+  if (N <= k) return nan;
+
+  PointCloud cloud;
+  cloud.N = N; cloud.dim = d; cloud.pts = const_cast<T*>(X);
+  my_kd_tree_t<T> index(d, cloud, KDTreeSingleIndexAdaptorParams(10));
+
+  std::vector<SortedArray1D<T>> marg(d);
+  {
+    std::vector<T> col(N);
+    for (int j = 0; j < d; j++) {
+      for (int i = 0; i < N; i++) col[i] = X[(size_t)i*d + j];
+      marg[j].build(col.data(), N);
+    }
+  }
+  const bool use_alpha = alpha > 0;
+  const T log_alpha = use_alpha ? std::log(alpha) : T(0);
+
+  T sum_psi = 0, sum_lnc = 0;
+  long long valid = 0, corrected = 0;
+  OmpExceptionGuard guard;
+  #pragma omp parallel reduction(+:sum_psi, sum_lnc, valid, corrected)
+  {
+  std::vector<size_t> nn_idx(k + 1);
+  std::vector<T>      nn_dist(k + 1);
+  std::vector<T>      P((size_t)k * d), C((size_t)d * d), V((size_t)d * d), h(d);
+  #pragma omp for schedule(static)
+  for (int i = 0; i < N; i++) {
+    guard.run([&] {
+      KNNResultSet<T> rs(k + 1);
+      rs.init(nn_idx.data(), nn_dist.data());
+      index.findNeighbors(rs, &X[(size_t)i*d], SearchParameters(0, false));
+      if (!(nn_dist[k] > 0)) return;   // k or more duplicates of x_i
+
+      // k neighbours other than i (i is normally first, but duplicates may reorder)
+      const T* xi = &X[(size_t)i*d];
+      int m = 0;
+      for (int r = 0; r <= k && m < k; r++) {
+        if (nn_idx[r] == (size_t)i) continue;
+        const T* xm = &X[nn_idx[r]*d];
+        for (int j = 0; j < d; j++) P[(size_t)m*d + j] = xm[j] - xi[j];
+        ++m;
+      }
+
+      // KSG type-2 marginal counts
+      T psi_i = 0;
+      bool box_ok = true;
+      for (int j = 0; j < d; j++) {
+        T hj = 0;
+        for (int r = 0; r < k; r++) hj = std::max(hj, std::abs(P[(size_t)r*d + j]));
+        h[j] = hj;
+        if (!(hj > 0)) box_ok = false;
+        psi_i += digamma(T(marg[j].countLE(xi[j], hj, i)));
+      }
+      sum_psi += psi_i;
+      ++valid;
+      if (!use_alpha || !box_ok) return;
+
+      // local PCA about x_i
+      for (int a = 0; a < d; a++)
+        for (int b = a; b < d; b++) {
+          T s = 0;
+          for (int r = 0; r < k; r++) s += P[(size_t)r*d + a] * P[(size_t)r*d + b];
+          C[a*d + b] = C[b*d + a] = s;
+        }
+      jacobi_eigenvectors(C.data(), V.data(), d);
+      T log_ratio = 0;
+      for (int l = 0; l < d; l++) {
+        T w = 0;
+        for (int r = 0; r < k; r++) {
+          T proj = 0;
+          for (int j = 0; j < d; j++) proj += P[(size_t)r*d + j] * V[j*d + l];
+          w = std::max(w, std::abs(proj));
+        }
+        if (!(w > 0)) return;          // degenerate neighbourhood: no correction
+        log_ratio += std::log(w) - std::log(h[l]);
+      }
+      if (log_ratio < log_alpha) {
+        sum_lnc += log_ratio;
+        ++corrected;
+      }
+    });
+  }
+  }
+  guard.rethrow();
+  if (valid == 0) return nan;
+  const T I_ksg = (d - 1) * digamma(T(N)) + digamma(T(k)) - T(d - 1) / k - sum_psi / valid;
+  if (ksg_out) *ksg_out = I_ksg;
+  if (frac_out) *frac_out = T(corrected) / valid;
+  return I_ksg - sum_lnc / valid;
 }

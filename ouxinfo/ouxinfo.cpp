@@ -178,6 +178,41 @@ double conditional_mutual_info_wrapper(py::array_t<double, py::array::c_style> x
 }
 
 
+py::object mutual_info_lnc_wrapper(py::array_t<double, py::array::c_style> x_obj, double alpha,
+                                   int k=5, bool return_parts=false){
+  check_knn_k(k);
+  py::buffer_info info = x_obj.request();
+  if (info.ndim != 2) {
+    throw std::runtime_error("Input dimension must be 2");
+  }
+  if (info.itemsize != sizeof(double)) {
+    throw std::runtime_error("Expected float64");
+  }
+  check_samples(info, "X");
+  const int N = static_cast<int>(info.shape[0]);
+  const int d = static_cast<int>(info.shape[1]);
+  if (d < 2) {
+    throw std::invalid_argument("X must have at least two columns (one per variable)");
+  }
+  if (k < d) {
+    throw std::invalid_argument("k must be >= the number of columns of X "
+                                "(the PCA rectangle of k < d points has zero volume)");
+  }
+  check_finite(&alpha, 1, "alpha");   // NaN compares true under -Ofast
+  if (!(alpha >= 0.0) || !(alpha <= 1.0)) {
+    throw std::invalid_argument("alpha must be in [0, 1]");
+  }
+  const double* x = static_cast<const double*>(info.ptr);
+  double ksg, frac, I;
+  {
+    py::gil_scoped_release release;
+    I = mutual_info_lnc(x, N, d, k, alpha, &ksg, &frac);
+  }
+  if (return_parts) return py::make_tuple(I, ksg, frac);
+  return py::float_(I);
+}
+
+
 double transfer_entropy_wrapper(py::array_t<double, py::array::c_style> x_obj, 
                                 py::array_t<double, py::array::c_style> y_obj,
                                 int tau=1, int m=1, int lag=1, double dt=1.e0, int k=5, int trial=0,
@@ -630,6 +665,56 @@ value : float
 Notes
 -----
 Uses KSG estimator type 1. See: Kraskov et al. (2004).
+)doc");
+  m.def("mutual_info_lnc", &mutual_info_lnc_wrapper,
+        py::arg("X"), py::arg("alpha"), py::arg("k")=5, py::arg("return_parts")=false,
+        R"doc(Compute mutual information with the Local Nonuniformity Correction (LNC).
+
+Estimator of Gao, Ver Steeg & Galstyan (2015) for strongly dependent variables:
+the KSG type-2 estimate is corrected where the k nearest neighbors occupy a
+much smaller, rotated rectangle than their max-norm rectangle.
+
+Parameters
+----------
+X : ndarray of shape (N, d), d >= 2
+    One column per scalar variable. Must be float64. The estimate is the
+    multi-information I(x_1 : ... : x_d) = sum_j H(x_j) - H(x); for d = 2 it is
+    the mutual information I(x_1; x_2).
+alpha : float in [0, 1]
+    Threshold of the correction: point i is corrected only if
+    V_bar(i) / V(i) < alpha. Values from the paper: alpha = 0.37 for k = 5,
+    d = 2 and alpha = 0.12 for k = 8, d = 5. alpha = 0 switches the correction
+    off and returns the KSG type-2 estimate (Eq. 15 of the paper).
+k : int, optional
+    Number of nearest neighbors, k >= d. Default 5.
+return_parts : bool, optional
+    If True, return (I_LNC, I_KSG, fraction of points corrected). Default False.
+
+Returns
+-------
+value : float or tuple
+    I_LNC in nats. NaN if N <= k. Points whose k-th neighbor distance is 0
+    (k or more duplicates) are left out of the averages; NaN if no point is left.
+
+Notes
+-----
+For every sample x_i, with its k nearest neighbors in the Chebyshev metric:
+
+    I_KSG = (d-1) psi(N) + psi(k) - (d-1)/k - < sum_j psi(n_j(i)) >
+    V(i)     = prod_j h_j(i),  h_j(i) = max over neighbors of |x_mj - x_ij|
+    V_bar(i) = prod_l max over neighbors of |(x_m - x_i) . v_l|
+    I_LNC = I_KSG - < log(V_bar(i)/V(i)) if V_bar(i)/V(i) < alpha else 0 >
+
+n_j(i) counts samples m != i with |x_mj - x_ij| <= h_j(i), and v_l are the
+principal axes of the neighbor offsets x_m - x_i (PCA with the mean fixed at
+x_i). For independent variables the few points that fall below alpha give a
+small positive bias (about +0.01 nats for d = 2, k = 5, alpha = 0.37 and
++0.03 nats for d = 5, k = 8, alpha = 0.12 at N = 3000); a larger alpha
+increases it. Unlike KSG, the correction is not invariant under a separate rescaling of
+each column, because the PCA rectangle is not; the paper applies it to raw data.
+
+See: Gao, Ver Steeg & Galstyan, "Efficient Estimation of Mutual Information for
+Strongly Dependent Variables", AISTATS 2015.
 )doc");
   m.def("transfer_entropy", &transfer_entropy_wrapper,
         py::arg("X"), py::arg("Y"), py::arg("tau")=1, py::arg("m")=1, py::arg("lag")=1,
