@@ -25,14 +25,20 @@ inline void check_samples(const py::buffer_info& info, const char* name) {
 // sa_X is non-null when dx==1 (sorted-array path).
 // idx_X is non-null when dx>1  (kd-tree path).
 // The joint XY tree and Y marginal are always built fresh.
+//
+// thei > 0: samples with |j - i| <= thei are excluded from the search and the
+// counts of point i, and psi(N) becomes the mean of psi(M_i + 1), where M_i is the
+// number of samples outside the window of i (as in mutual_info_Thei).
 // ============================================================
 template<typename T>
 T mi_with_prebuilt_x(
     T* X, T* Y_data, int k, int dx, int dy, int N,
     const SortedArray1D<T>*  sa_X,
-    const my_kd_tree_t<T>*  idx_X)
+    const my_kd_tree_t<T>*  idx_X,
+    int thei = 0)
 {
-  if (N <= k) return std::numeric_limits<T>::quiet_NaN();
+  check_theiler(thei);
+  if (theiler_too_few(N, k, thei)) return std::numeric_limits<T>::quiet_NaN();
   int dxy = dx + dy;
 
   std::vector<T> XY((size_t)N * dxy);
@@ -54,33 +60,31 @@ T mi_with_prebuilt_x(
     idx_Y = std::make_unique<my_kd_tree_t<T>>(dy, cloud_Y, KDTreeSingleIndexAdaptorParams(10));
   }
 
-  T   sum_psi_nX = 0, sum_psi_nY = 0;
+  T   sum_psi_nX = 0, sum_psi_nY = 0, sum_psi_nN = 0;
   int valid_pts  = 0;
-  #pragma omp parallel reduction(+:sum_psi_nX, sum_psi_nY, valid_pts)
+  #pragma omp parallel reduction(+:sum_psi_nX, sum_psi_nY, sum_psi_nN, valid_pts)
   {
   std::vector<size_t> ret_index(k+1);
   std::vector<T>      out_dist(k+1);
   #pragma omp for schedule(static)
   for (int i = 0; i < N; i++) {
-    KNNResultSet<T> resultSet(k+1);
-    resultSet.init(ret_index.data(), out_dist.data());
-    index_XY.findNeighbors(resultSet, &XY[(size_t)i*dxy], SearchParameters(0, false));
-    T eps = out_dist[k];
+    T eps = kth_neighbor_dist(index_XY, &XY[(size_t)i*dxy], i, k, thei,
+                              ret_index.data(), out_dist.data());
 
     int cx;
     if (dx == 1) {
-      cx = sa_X->countStrict(X[i], eps, i);
+      cx = sa_X->count(X[i], eps, i, thei);
     } else {
-      StrictRadiusCountSet<T> rs(eps, (size_t)i);
+      StrictRadiusCountSet<T> rs(eps, (size_t)i, thei);
       idx_X->findNeighbors(rs, &X[(size_t)i*dx], SearchParameters(0, false));
       cx = (int)rs.count;
     }
 
     int cy;
     if (dy == 1) {
-      cy = sa_Y.countStrict(Y_data[i], eps, i);
+      cy = sa_Y.count(Y_data[i], eps, i, thei);
     } else {
-      StrictRadiusCountSet<T> rs(eps, (size_t)i);
+      StrictRadiusCountSet<T> rs(eps, (size_t)i, thei);
       idx_Y->findNeighbors(rs, &Y_data[(size_t)i*dy], SearchParameters(0, false));
       cy = (int)rs.count;
     }
@@ -90,14 +94,25 @@ T mi_with_prebuilt_x(
     if (eps > 0) {
       sum_psi_nX += digamma(cx + 1.0);
       sum_psi_nY += digamma(cy + 1.0);
+      if (thei > 0) sum_psi_nN += digamma(theiler_admissible(i, N, thei) + 1.0);
       ++valid_pts;
     }
   }
   }
   T I = std::numeric_limits<T>::quiet_NaN();  // stays NaN if every point had eps == 0
-  if (valid_pts > 0)
-    I = digamma(k) - sum_psi_nX/valid_pts - sum_psi_nY/valid_pts + digamma(N);
+  if (valid_pts > 0) {
+    T psi_N = (thei == 0) ? T(digamma(N)) : sum_psi_nN/valid_pts;
+    I = digamma(k) - sum_psi_nX/valid_pts - sum_psi_nY/valid_pts + psi_N;
+  }
   return I;
+}
+
+
+// KSG MI of two (N, d) arrays with an optional Theiler window.
+template<typename T>
+T mutual_info_auto(T* X, T* Y, int k, int dx, int dy, int N, int thei) {
+  return thei == 0 ? mutual_info(&X, &Y, k, dx, dy, N)
+                   : mutual_info_Thei(&X, &Y, k, dx, dy, N, thei);
 }
 
 
@@ -109,8 +124,9 @@ T mi_with_prebuilt_x(
 // when mutual_info() is called twice independently.
 // ============================================================
 template<typename T>
-T information_flow(T* X, T* Y, int tau, T dt, int k, int dx, int dy, int N) {
-  if (N - tau <= k) return std::numeric_limits<T>::quiet_NaN();
+T information_flow(T* X, T* Y, int tau, T dt, int k, int dx, int dy, int N, int thei = 0) {
+  check_theiler(thei);
+  if (theiler_too_few((long long)N - tau, k, thei)) return std::numeric_limits<T>::quiet_NaN();
   int Neff = N - tau;
   T*  Z    = Y + tau * dy;
 
@@ -127,8 +143,8 @@ T information_flow(T* X, T* Y, int tau, T dt, int k, int dx, int dy, int N) {
   const SortedArray1D<T>*  sa_X_ptr  = (dx == 1)  ? &sa_X         : nullptr;
   const my_kd_tree_t<T>*   idx_X_ptr = (dx != 1)  ? idx_X.get()   : nullptr;
 
-  T Ilag = mi_with_prebuilt_x(X, Z, k, dx, dy, Neff, sa_X_ptr, idx_X_ptr);
-  T I    = mi_with_prebuilt_x(X, Y, k, dx, dy, Neff, sa_X_ptr, idx_X_ptr);
+  T Ilag = mi_with_prebuilt_x(X, Z, k, dx, dy, Neff, sa_X_ptr, idx_X_ptr, thei);
+  T I    = mi_with_prebuilt_x(X, Y, k, dx, dy, Neff, sa_X_ptr, idx_X_ptr, thei);
   return (Ilag - I) / (tau * dt);
 }
 
@@ -172,10 +188,11 @@ struct CountSpace {
 
   const T* point(int i) const { return &pts[(size_t)i * dim]; }
 
-  // Number of points j != i with max_d |p_j - p_i| < eps.
-  int count(int i, T eps) const {
-    if (dim == 1) return sa.countStrict(pts[i], eps, i);
-    StrictRadiusCountSet<T> rs(eps, (size_t)i);
+  // Number of points j with max_d |p_j - p_i| < eps outside the Theiler window
+  // |j - i| <= thei (j != i for thei = 0).
+  int count(int i, T eps, int thei = 0) const {
+    if (dim == 1) return sa.count(pts[i], eps, i, thei);
+    StrictRadiusCountSet<T> rs(eps, (size_t)i, thei);
     tree->findNeighbors(rs, point(i), SearchParameters(0, false));
     return (int)rs.count;
   }
@@ -192,12 +209,13 @@ struct CountSpace {
 // ============================================================
 template<typename T>
 T cmi_with_prebuilt(const CountSpace<T>& sZ, const CountSpace<T>& sXZ,
-                    const CountSpace<T>& sYZ, int k)
+                    const CountSpace<T>& sYZ, int k, int thei = 0)
 {
   const int N = sZ.n;
   if (sXZ.n != N || sYZ.n != N)
     throw std::runtime_error("cmi_with_prebuilt: count spaces differ in length");
-  if (N <= k) return std::numeric_limits<T>::quiet_NaN();
+  check_theiler(thei);
+  if (theiler_too_few(N, k, thei)) return std::numeric_limits<T>::quiet_NaN();
   const int dxz  = sXZ.dim;
   const int dy   = sYZ.dim - sZ.dim;
   const int dxyz = dxz + dy;
@@ -221,16 +239,14 @@ T cmi_with_prebuilt(const CountSpace<T>& sZ, const CountSpace<T>& sXZ,
   std::vector<T>      out_dist(k+1);
   #pragma omp for schedule(static)
   for (int i = 0; i < N; i++) {
-    KNNResultSet<T> resultSet(k+1);
-    resultSet.init(ret_index.data(), out_dist.data());
-    index_XYZ.findNeighbors(resultSet, &XYZ[(size_t)i * dxyz], SearchParameters(0, false));
-    T eps = out_dist[k];
+    T eps = kth_neighbor_dist(index_XYZ, &XYZ[(size_t)i * dxyz], i, k, thei,
+                              ret_index.data(), out_dist.data());
 
     // only degenerate points with eps == 0 (duplicates) are skipped
     if (eps > 0) {
-      sum_psi_nZ  += digamma(sZ.count(i, eps)  + 1.0);
-      sum_psi_nXZ += digamma(sXZ.count(i, eps) + 1.0);
-      sum_psi_nYZ += digamma(sYZ.count(i, eps) + 1.0);
+      sum_psi_nZ  += digamma(sZ.count(i, eps, thei)  + 1.0);
+      sum_psi_nXZ += digamma(sXZ.count(i, eps, thei) + 1.0);
+      sum_psi_nYZ += digamma(sYZ.count(i, eps, thei) + 1.0);
       ++valid_pts;
     }
   }
@@ -250,8 +266,9 @@ T cmi_with_prebuilt(const CountSpace<T>& sZ, const CountSpace<T>& sXZ,
 // ============================================================
 template<typename T>
 T conditional_information_flow(const T* X, const T* Y, const T* Z, int tau, T dt, int k,
-                               int dx, int dy, int dz, int N) {
-  if (N - tau <= k) return std::numeric_limits<T>::quiet_NaN();
+                               int dx, int dy, int dz, int N, int thei = 0) {
+  check_theiler(thei);
+  if (theiler_too_few((long long)N - tau, k, thei)) return std::numeric_limits<T>::quiet_NaN();
   int Neff = N - tau;
 
   CountSpace<T> sZ, sXZ, sYZ, sYlagZ;
@@ -260,8 +277,8 @@ T conditional_information_flow(const T* X, const T* Y, const T* Z, int tau, T dt
   sYZ.build({{Y, dy}, {Z, dz}}, Neff);
   sYlagZ.build({{Y + (size_t)tau * dy, dy}, {Z, dz}}, Neff);
 
-  T Ilag = cmi_with_prebuilt(sZ, sXZ, sYlagZ, k);
-  T I    = cmi_with_prebuilt(sZ, sXZ, sYZ,    k);
+  T Ilag = cmi_with_prebuilt(sZ, sXZ, sYlagZ, k, thei);
+  T I    = cmi_with_prebuilt(sZ, sXZ, sYZ,    k, thei);
   return (Ilag - I) / (tau * dt);
 }
 
@@ -272,7 +289,7 @@ T conditional_information_flow(const T* X, const T* Y, const T* Z, int tau, T dt
 py::object information_flow_causal_map_wrapper(
   py::array_t<double, py::array::c_style> X_obj,
   py::array_t<int,    py::array::c_style> tau_obj,
-  double dt=1.e0, int k=5, int n_threads=1)
+  double dt=1.e0, int k=5, int n_threads=1, int thei=0)
 {
   py::buffer_info info     = X_obj.request();
   py::buffer_info info_tau = tau_obj.request();
@@ -342,10 +359,10 @@ py::object information_flow_causal_map_wrapper(
         return;
       }
 
-      double I_ij    = mi_with_prebuilt_x(xi, xj,       k, 1, 1, Neff, &sa_vars[i],     no_kd);
-      double Ilag_ji = mi_with_prebuilt_x(xi, xj + tau, k, 1, 1, Neff, &sa_vars[i],     no_kd);
-      double Ilag_ij = mi_with_prebuilt_x(xj, xi + tau, k, 1, 1, Neff, &sa_vars[j],     no_kd);
-      double Ilag_dI = mi_with_prebuilt_x(xi + tau, xj + tau, k, 1, 1, Neff, &sa_lag_vars[i], no_kd);
+      double I_ij    = mi_with_prebuilt_x(xi, xj,       k, 1, 1, Neff, &sa_vars[i],     no_kd, thei);
+      double Ilag_ji = mi_with_prebuilt_x(xi, xj + tau, k, 1, 1, Neff, &sa_vars[i],     no_kd, thei);
+      double Ilag_ij = mi_with_prebuilt_x(xj, xi + tau, k, 1, 1, Neff, &sa_vars[j],     no_kd, thei);
+      double Ilag_dI = mi_with_prebuilt_x(xi + tau, xj + tau, k, 1, 1, Neff, &sa_lag_vars[i], no_kd, thei);
 
       double if_ji    = (Ilag_ji - I_ij) / (tau * dt);
       double if_ij    = (Ilag_ij - I_ij) / (tau * dt);
@@ -379,20 +396,20 @@ py::object information_flow_causal_map_wrapper(
         return;
       }
 
-      double I_i = mutual_info(&xi, &xj, k, dx, dx, Neff_i);
+      double I_i = mutual_info_auto(xi, xj, k, dx, dx, Neff_i, thei);
 
       double *yi    = xj + tau_i * dx;
-      double Ilag_ji = mutual_info(&xi, &yi, k, dx, dx, Neff_i);
+      double Ilag_ji = mutual_info_auto(xi, yi, k, dx, dx, Neff_i, thei);
       IF[j*N+i] = (Ilag_ji - I_i) / (tau_i * dt);
 
-      double I_j    = (tau_i == tau_j) ? I_i : mutual_info(&xj, &xi, k, dx, dx, Neff_j);
+      double I_j    = (tau_i == tau_j) ? I_i : mutual_info_auto(xj, xi, k, dx, dx, Neff_j, thei);
       double *yj    = xi + tau_j * dx;
-      double Ilag_ij = mutual_info(&xj, &yj, k, dx, dx, Neff_j);
+      double Ilag_ij = mutual_info_auto(xj, yj, k, dx, dx, Neff_j, thei);
       IF[i*N+j] = (Ilag_ij - I_j) / (tau_j * dt);
 
       double *xi_s  = xi + tau_i * dx;
       double *xj_s  = xj + tau_i * dx;
-      double Ilag_xy = mutual_info(&xi_s, &xj_s, k, dx, dx, Neff_i);
+      double Ilag_xy = mutual_info_auto(xi_s, xj_s, k, dx, dx, Neff_i, thei);
       dI[j*N+i] = dI[i*N+j] = (Ilag_xy - I_i) / (tau_i * dt);
     });
     omp_exc.rethrow();
@@ -418,7 +435,7 @@ py::object information_flow_causal_map_mask_wrapper(
   py::array_t<double, py::array::c_style> X_obj,
   py::object mask_obj,
   py::array_t<int, py::array::c_style> tau_obj,
-  double dt=1.0, int k=5, int n_threads=1)
+  double dt=1.0, int k=5, int n_threads=1, int thei=0)
 {
   py::buffer_info info_X = X_obj.request();
   if (info_X.ndim != 2)
@@ -506,10 +523,10 @@ py::object information_flow_causal_map_mask_wrapper(
       return;
     }
 
-    double I_ab    = mi_with_prebuilt_x(xb, xa,       k, 1, 1, Neff, &sa_vars[b],     no_kd);
-    double Ilag_ab = mi_with_prebuilt_x(xb, xa + tau, k, 1, 1, Neff, &sa_vars[b],     no_kd);
-    double Ilag_ba = mi_with_prebuilt_x(xa, xb + tau, k, 1, 1, Neff, &sa_vars[a],     no_kd);
-    double Ilag_dI = mi_with_prebuilt_x(xb + tau, xa + tau, k, 1, 1, Neff, &sa_lag_vars[b], no_kd);
+    double I_ab    = mi_with_prebuilt_x(xb, xa,       k, 1, 1, Neff, &sa_vars[b],     no_kd, thei);
+    double Ilag_ab = mi_with_prebuilt_x(xb, xa + tau, k, 1, 1, Neff, &sa_vars[b],     no_kd, thei);
+    double Ilag_ba = mi_with_prebuilt_x(xa, xb + tau, k, 1, 1, Neff, &sa_vars[a],     no_kd, thei);
+    double Ilag_dI = mi_with_prebuilt_x(xb + tau, xa + tau, k, 1, 1, Neff, &sa_lag_vars[b], no_kd, thei);
 
     double if_ab    = (Ilag_ab - I_ab) / (tau * dt);
     double if_ba    = (Ilag_ba - I_ab) / (tau * dt);
@@ -533,7 +550,7 @@ py::object information_flow_causal_map_mask_wrapper(
 py::array_t<double> information_flow_only_causal_map_wrapper(
   py::array_t<double, py::array::c_style> X_obj,
   py::array_t<int,    py::array::c_style> tau_obj,
-  double dt=1.e0, int k=5, int n_threads=1)
+  double dt=1.e0, int k=5, int n_threads=1, int thei=0)
 {
   py::buffer_info info     = X_obj.request();
   py::buffer_info info_tau = tau_obj.request();
@@ -587,15 +604,15 @@ py::array_t<double> information_flow_only_causal_map_wrapper(
       return;
     }
 
-    double I_i = mutual_info(&xi, &xj, k, dx, dx, Neff_i);
+    double I_i = mutual_info_auto(xi, xj, k, dx, dx, Neff_i, thei);
 
     double *yi    = xj + tau_i * dx;
-    double Ilag_ji = mutual_info(&xi, &yi, k, dx, dx, Neff_i);
+    double Ilag_ji = mutual_info_auto(xi, yi, k, dx, dx, Neff_i, thei);
     IF[j*N+i] = (Ilag_ji - I_i) / (tau_i * dt);
 
-    double I_j    = (tau_i == tau_j) ? I_i : mutual_info(&xj, &xi, k, dx, dx, Neff_j);
+    double I_j    = (tau_i == tau_j) ? I_i : mutual_info_auto(xj, xi, k, dx, dx, Neff_j, thei);
     double *yj    = xi + tau_j * dx;
-    double Ilag_ij = mutual_info(&xj, &yj, k, dx, dx, Neff_j);
+    double Ilag_ij = mutual_info_auto(xj, yj, k, dx, dx, Neff_j, thei);
     IF[i*N+j] = (Ilag_ij - I_j) / (tau_j * dt);
   });
   omp_exc.rethrow();
@@ -611,7 +628,7 @@ py::array_t<double> information_flow_only_causal_map_mask_wrapper(
   py::array_t<double, py::array::c_style> X_obj,
   py::object mask_obj,
   py::array_t<int, py::array::c_style> tau_obj,
-  double dt=1.0, int k=5, int n_threads=1)
+  double dt=1.0, int k=5, int n_threads=1, int thei=0)
 {
   py::buffer_info info_X = X_obj.request();
   if (info_X.ndim != 2)
@@ -692,9 +709,9 @@ py::array_t<double> information_flow_only_causal_map_mask_wrapper(
       return;
     }
 
-    double I_ab    = mi_with_prebuilt_x(xb, xa,       k, 1, 1, Neff, &sa_vars[b], no_kd);
-    double Ilag_ab = mi_with_prebuilt_x(xb, xa + tau, k, 1, 1, Neff, &sa_vars[b], no_kd);
-    double Ilag_ba = mi_with_prebuilt_x(xa, xb + tau, k, 1, 1, Neff, &sa_vars[a], no_kd);
+    double I_ab    = mi_with_prebuilt_x(xb, xa,       k, 1, 1, Neff, &sa_vars[b], no_kd, thei);
+    double Ilag_ab = mi_with_prebuilt_x(xb, xa + tau, k, 1, 1, Neff, &sa_vars[b], no_kd, thei);
+    double Ilag_ba = mi_with_prebuilt_x(xa, xb + tau, k, 1, 1, Neff, &sa_vars[a], no_kd, thei);
     IF[a*Nx+b] = (Ilag_ab - I_ab) / (tau * dt);
     IF[b*Nx+a] = (Ilag_ba - I_ab) / (tau * dt);
   });
@@ -720,7 +737,7 @@ py::object information_flow_causal_map_cond_wrapper(
   py::array_t<double, py::array::c_style> X_obj,
   py::object Z_obj,
   py::object mask_obj,
-  int tau, double dt=1.0, int k=5, int n_threads=1, bool full=false)
+  int tau, double dt=1.0, int k=5, int n_threads=1, bool full=false, int thei=0)
 {
   py::buffer_info info = X_obj.request();
   if (info.ndim != 2 && info.ndim != 3)
@@ -817,16 +834,16 @@ py::object information_flow_causal_map_cond_wrapper(
     int a = pairs[p].first;
     int b = pairs[p].second;
 
-    double I_ab    = cmi_with_prebuilt(sZ, sA[a], sA[b], k);
-    double Ilag_ab = cmi_with_prebuilt(sZ, sA[b], sB[a], k);   // x_b,t vs x_a,t+tau
-    double Ilag_ba = cmi_with_prebuilt(sZ, sA[a], sB[b], k);   // x_a,t vs x_b,t+tau
+    double I_ab    = cmi_with_prebuilt(sZ, sA[a], sA[b], k, thei);
+    double Ilag_ab = cmi_with_prebuilt(sZ, sA[b], sB[a], k, thei);   // x_b,t vs x_a,t+tau
+    double Ilag_ba = cmi_with_prebuilt(sZ, sA[a], sB[b], k, thei);   // x_a,t vs x_b,t+tau
     double if_ab   = (Ilag_ab - I_ab) / (tau * dt);
     double if_ba   = (Ilag_ba - I_ab) / (tau * dt);
     IF[a*Nx+b] = if_ab;
     IF[b*Nx+a] = if_ba;
 
     if (full) {
-      double Ilag_dI = cmi_with_prebuilt(sZ, sB[a], sB[b], k);
+      double Ilag_dI = cmi_with_prebuilt(sZ, sB[a], sB[b], k, thei);
       double di_val  = (Ilag_dI - I_ab) / (tau * dt);
       dI[a*Nx+b]   = dI[b*Nx+a]   = di_val;
       Leak[a*Nx+b] = Leak[b*Nx+a] = di_val - if_ab - if_ba;
@@ -848,9 +865,11 @@ py::object information_flow_causal_map_dispatcher(
     py::object mask_obj,
     double dt, int k, int n_threads,
     bool full,
-    py::object Z_obj)
+    py::object Z_obj,
+    int thei)
 {
   check_knn_k(k);
+  check_theiler(thei);
   {
     py::buffer_info info = X_obj.request();
     if (info.ndim != 2 && info.ndim != 3)
@@ -889,18 +908,18 @@ py::object information_flow_causal_map_dispatcher(
 
   if (!Z_obj.is_none()) {
     int tau = (tau_arr.size() > 0) ? tau_arr.at(0) : 0;
-    return information_flow_causal_map_cond_wrapper(X_obj, Z_obj, mask_obj, tau, dt, k, n_threads, full);
+    return information_flow_causal_map_cond_wrapper(X_obj, Z_obj, mask_obj, tau, dt, k, n_threads, full, thei);
   }
 
   if (full) {
     if (mask_obj.is_none())
-      return information_flow_causal_map_wrapper(X_obj, tau_arr, dt, k, n_threads);
+      return information_flow_causal_map_wrapper(X_obj, tau_arr, dt, k, n_threads, thei);
     else
-      return information_flow_causal_map_mask_wrapper(X_obj, mask_obj, tau_arr, dt, k, n_threads);
+      return information_flow_causal_map_mask_wrapper(X_obj, mask_obj, tau_arr, dt, k, n_threads, thei);
   } else {
     if (mask_obj.is_none())
-      return information_flow_only_causal_map_wrapper(X_obj, tau_arr, dt, k, n_threads);
+      return information_flow_only_causal_map_wrapper(X_obj, tau_arr, dt, k, n_threads, thei);
     else
-      return information_flow_only_causal_map_mask_wrapper(X_obj, mask_obj, tau_arr, dt, k, n_threads);
+      return information_flow_only_causal_map_mask_wrapper(X_obj, mask_obj, tau_arr, dt, k, n_threads, thei);
   }
 }

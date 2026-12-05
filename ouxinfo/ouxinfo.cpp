@@ -181,7 +181,7 @@ double conditional_mutual_info_wrapper(py::array_t<double, py::array::c_style> x
 double transfer_entropy_wrapper(py::array_t<double, py::array::c_style> x_obj, 
                                 py::array_t<double, py::array::c_style> y_obj,
                                 int tau=1, int m=1, int lag=1, double dt=1.e0, int k=5, int trial=0,
-                                int seed=-1){
+                                int seed=-1, int Thei=0){
   /*
   Parameters
   ----------
@@ -201,12 +201,15 @@ double transfer_entropy_wrapper(py::array_t<double, py::array::c_style> x_obj,
           The number of trials for surrogate analysis.
   seed  : int, optional
           Seed of the surrogate shuffles; negative = random.
+  Thei  : int, optional
+          Half-width of the Theiler window (in samples).
   Returns
   -------
   double
     transfer entropy.
   */
   check_knn_k(k);
+  check_theiler(Thei);
   py::buffer_info info_x = x_obj.request();
   py::buffer_info info_y = y_obj.request();
   if (info_x.ndim != 2 || info_y.ndim != 2) {
@@ -252,7 +255,7 @@ double transfer_entropy_wrapper(py::array_t<double, py::array::c_style> x_obj,
   // offset x & z
   double *x_valid = x + (size_t)i_start * dx;
   double *z_valid = y + (size_t)(i_start + tau) * dy;
-  double TE  = conditional_mutual_info(&x_valid, &z_valid, &y_past, k, dx, dy, dy_past, Nt); // I(X^n;Y^{n+tau}|Y^n)
+  double TE  = conditional_mutual_info(&x_valid, &z_valid, &y_past, k, dx, dy, dy_past, Nt, Thei); // I(X^n;Y^{n+tau}|Y^n)
   double TEs = 0.e0;
   if (trial > 0) {
     std::vector<int> idx(Nt);
@@ -268,7 +271,7 @@ double transfer_entropy_wrapper(py::array_t<double, py::array::c_style> x_obj,
                   xs_data.begin() + ((size_t)i * dx));
       }
       double *xs_ptr = xs_data.data();
-      TEs += conditional_mutual_info(&xs_ptr, &z_valid, &y_past, k, dx, dy, dy_past, Nt); // I(Xs^n:Y^{n+tau}|Y^n)
+      TEs += conditional_mutual_info(&xs_ptr, &z_valid, &y_past, k, dx, dy, dy_past, Nt, Thei); // I(Xs^n:Y^{n+tau}|Y^n)
     }
     TEs /= static_cast<double>(trial);
   }
@@ -278,7 +281,8 @@ double transfer_entropy_wrapper(py::array_t<double, py::array::c_style> x_obj,
 
 double information_flow_wrapper(py::array_t<double, py::array::c_style> x_obj, 
                                 py::array_t<double, py::array::c_style> y_obj,
-                                int tau=1, double dt=1.e0, int k=5, py::object z_obj=py::none()){
+                                int tau=1, double dt=1.e0, int k=5, py::object z_obj=py::none(),
+                                int Thei=0){
   /*
   Parameters
   ----------
@@ -292,12 +296,15 @@ double information_flow_wrapper(py::array_t<double, py::array::c_style> x_obj,
         Number of nearest neighbors.
   z   : ndarray (N, dim), optional
         Conditioning variable (conditional information flow).
+  Thei: int, optional
+        Half-width of the Theiler window (in samples).
   Returns
   -------
   double
     information flow.
   */
   check_knn_k(k);
+  check_theiler(Thei);
   py::buffer_info info_x = x_obj.request();
   py::buffer_info info_y = y_obj.request();
   if (info_x.ndim != 2 || info_y.ndim != 2) {
@@ -321,7 +328,7 @@ double information_flow_wrapper(py::array_t<double, py::array::c_style> x_obj,
     throw std::invalid_argument("tau must be >= 1");  // the rate is divided by tau * dt
   }
   if (z_obj.is_none()) {
-    return information_flow<double>(x, y, tau, dt, k, dx, dy, N);
+    return information_flow<double>(x, y, tau, dt, k, dx, dy, N, Thei);
   }
   auto z_arr = z_obj.cast<py::array_t<double, py::array::c_style | py::array::forcecast>>();
   py::buffer_info info_z = z_arr.request();
@@ -334,14 +341,15 @@ double information_flow_wrapper(py::array_t<double, py::array::c_style> x_obj,
   check_samples(info_z, "Z");
   const double *z = static_cast<const double*>(info_z.ptr);
   int dz = static_cast<int>(info_z.shape[1]);
-  return conditional_information_flow<double>(x, y, z, tau, dt, k, dx, dy, dz, N);
+  return conditional_information_flow<double>(x, y, z, tau, dt, k, dx, dy, dz, N, Thei);
 }
 
 
 py::array_t<double> transfer_entropy_causal_map_wrapper(
   py::array_t<double, py::array::c_style> X_obj,
   py::array_t<int,    py::array::c_style> tau_obj,
-  int m=1, int lag=1, double dt=1.e0, int k=5, int trial=0, int n_threads=1, int seed=1234){
+  int m=1, int lag=1, double dt=1.e0, int k=5, int trial=0, int n_threads=1, int seed=1234,
+  int Thei=0){
   /*
   Parameters
   ----------
@@ -362,12 +370,15 @@ py::array_t<double> transfer_entropy_causal_map_wrapper(
               The number of threads used for OpenMP.
   seed      : int, optional
               Seed of the surrogate shuffles (combined with the pair index).
+  Thei      : int, optional
+              Half-width of the Theiler window (in samples).
   Returns
   -------
   double
     transfer entropy causal map.
   */
   check_knn_k(k);
+  check_theiler(Thei);
   py::buffer_info info     = X_obj.request();
   py::buffer_info info_tau = tau_obj.request();
   // error messages
@@ -463,7 +474,7 @@ py::array_t<double> transfer_entropy_causal_map_wrapper(
         double *xi_valid = xi + (size_t)i_start * dx;
         double *z_valid  = xj + (size_t)(i_start + tau) * dx;
         // I(X^n;Y^{n+tau}|Y^past)
-        double TE_val = conditional_mutual_info(&xi_valid, &z_valid, &xj_past, k, dx, dx, dx_past, Neff);
+        double TE_val = conditional_mutual_info(&xi_valid, &z_valid, &xj_past, k, dx, dx, dx_past, Neff, Thei);
         double TEs = 0.0;
         if (trial > 0) {
           // seeded per pair, so the result does not depend on thread scheduling
@@ -480,7 +491,7 @@ py::array_t<double> transfer_entropy_causal_map_wrapper(
             }
             double *xs_ptr = xs_data.data();
             // I(X^n;Y^{n+tau}|Y^past)
-            TEs += conditional_mutual_info(&xs_ptr, &z_valid, &xj_past, k, dx, dx, dx_past, Neff);
+            TEs += conditional_mutual_info(&xs_ptr, &z_valid, &xj_past, k, dx, dx, dx_past, Neff, Thei);
           }
           TEs /= static_cast<double>(trial);
         }
@@ -623,6 +634,7 @@ Uses KSG estimator type 1. See: Kraskov et al. (2004).
   m.def("transfer_entropy", &transfer_entropy_wrapper,
         py::arg("X"), py::arg("Y"), py::arg("tau")=1, py::arg("m")=1, py::arg("lag")=1,
         py::arg("dt")=1.e0, py::arg("k")=5, py::arg("trial")=0, py::arg("seed")=-1,
+        py::arg("Thei")=0,
         R"doc(Compute transfer entropy from X to Y using the KSG estimator.
 
 Parameters
@@ -645,12 +657,18 @@ trial : int, optional
     Number of surrogate trials for significance testing. Default 0.
 seed : int, optional
     Seed of the surrogate shuffles. Negative (default) draws a random seed.
+Thei : int, optional
+    Half-width of the Theiler window, in samples (>= 0). Sample pairs (t, t') with
+    |t - t'| <= Thei are never neighbors of each other in the k-NN search or in the
+    neighbor counts, which removes the bias from temporal correlation of densely
+    sampled series. Default 0 (no exclusion beyond the point itself).
+    The window acts on the time index t of the samples (X_t, Y_{t+tau}, Y_t^(m)).
 
 Returns
 -------
 value : float
     Transfer entropy TE(X -> Y) per unit time, in nats / (tau * dt). NaN if the number of
-    usable samples, N - tau - (m - 1) * lag, is at most k.
+    usable samples, Neff = N - tau - (m - 1) * lag, is below k + 2 * Thei + 1.
 
 Notes
 -----
@@ -660,7 +678,7 @@ See: Schreiber (2000), Kraskov et al. (2004).
 )doc");
   m.def("information_flow", &information_flow_wrapper,
         py::arg("X"), py::arg("Y"), py::arg("tau")=1, py::arg("dt")=1.e0, py::arg("k")=5,
-        py::arg("Z")=py::none(),
+        py::arg("Z")=py::none(), py::arg("Thei")=0,
         R"doc(Compute information flow from X to Y using the KSG estimator.
 
 Parameters
@@ -678,13 +696,20 @@ k : int, optional
 Z : ndarray of shape (N, dim_z), optional
     Conditioning time series. If given, the conditional information flow
     from X to Y given Z is returned. Default None.
+Thei : int, optional
+    Half-width of the Theiler window, in samples (>= 0). Sample pairs (t, t') with
+    |t - t'| <= Thei are never neighbors of each other in the k-NN search or in the
+    neighbor counts, which removes the bias from temporal correlation of densely
+    sampled series. Default 0 (no exclusion beyond the point itself).
+    The window acts on the time index t of the samples (X_t, Y_t, Y_{t+tau}, Z_t),
+    and is applied to both (conditional) mutual informations.
 
 Returns
 -------
 value : float
     Information flow T_{X->Y}: rate of change of I(X; Y) caused by the evolution of Y
     with X held fixed (information flowing from X to Y), in nats per unit time.
-    NaN if N - tau <= k.
+    NaN if N - tau < k + 2 * Thei + 1.
 
 Notes
 -----
@@ -706,7 +731,7 @@ See: Horowitz & Esposito (2014).
   m.def("transfer_entropy_causal_map", &transfer_entropy_causal_map_wrapper,
         py::arg("X"), py::arg("tau"), py::arg("m")=1, py::arg("lag")=1,
         py::arg("dt")=1.e0, py::arg("k")=5, py::arg("trial")=0, py::arg("n_threads")=1,
-        py::arg("seed")=1234,
+        py::arg("seed")=1234, py::arg("Thei")=0,
         R"doc(Compute a transfer entropy causal map for multivariate time series.
 
 Parameters
@@ -731,12 +756,17 @@ n_threads : int, optional
 seed : int, optional
     Seed of the surrogate shuffles; each pair uses (seed, j, i), so the result
     does not depend on n_threads. Default 1234.
+Thei : int, optional
+    Half-width of the Theiler window, in samples (>= 0). Sample pairs (t, t') with
+    |t - t'| <= Thei are never neighbors of each other in the k-NN search or in the
+    neighbor counts, which removes the bias from temporal correlation of densely
+    sampled series. Default 0 (no exclusion beyond the point itself).
 
 Returns
 -------
 value : ndarray of shape (N, N)
     Causal map where entry [i, j] is TE(X_j -> X_i).
-    Diagonal entries, and entries with at most k usable samples, are NaN.
+    Diagonal entries, and entries with fewer than k + 2 * Thei + 1 usable samples, are NaN.
 )doc");
   m.def("information_flow_causal_map", &information_flow_causal_map_dispatcher,
         py::arg("X"),
@@ -747,6 +777,7 @@ value : ndarray of shape (N, N)
         py::arg("n_threads") = 1,
         py::arg("full")      = false,
         py::arg("Z")         = py::none(),
+        py::arg("Thei")      = 0,
         R"doc(Compute an information flow causal map for multivariate time series.
 
 Two modes depending on whether *mask* is supplied:
@@ -783,6 +814,12 @@ Z : ndarray of shape (Nt,) or (Nt, dim_z), optional
     information is replaced by the conditional mutual information given Z_t
     (conditional causal map). X may then be 2D or 3D in both modes.
     Default None.
+Thei : int, optional
+    Half-width of the Theiler window, in samples (>= 0). Sample pairs (t, t') with
+    |t - t'| <= Thei are never neighbors of each other in the k-NN search or in the
+    neighbor counts, which removes the bias from temporal correlation of densely
+    sampled series. Default 0 (no exclusion beyond the point itself).
+    Applied to every (conditional) mutual information of the map.
 
 Returns
 -------
@@ -792,7 +829,7 @@ When full=False : ndarray of shape (N, N)
 When full=True : tuple of three ndarray of shape (N, N)
     (IF_map, Leak_map, dI_map).  IF_map[i, j] = IF from X_j to X_i.
     Diagonal entries are NaN.  Unmasked entries are 0 (masked mode).
-Computed entries are NaN if Nt - tau <= k (no k-th neighbor).
+Computed entries are NaN if Nt - tau < k + 2 * Thei + 1 (no k-th neighbor).
 
 Notes
 -----

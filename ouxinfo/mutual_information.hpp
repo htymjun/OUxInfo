@@ -101,25 +101,99 @@ inline void check_history_dim(long long m, long long dim) {
 
 
 // ============================================================
+// Theiler window
+//
+// Samples j with |j - i| <= thei are temporal neighbours of sample i and are excluded
+// from every neighbour search and every radius count of point i (Theiler 1986).
+// thei = 0 excludes only i itself, i.e. the ordinary estimators.
+// ============================================================
+inline void check_theiler(int thei) {
+  if (thei < 0) throw std::invalid_argument("Thei must be non-negative");
+}
+
+inline bool in_theiler_window(size_t j, int i, int thei) {
+  const long long d = (long long)j - (long long)i;
+  return d <= thei && d >= -(long long)thei;
+}
+
+// The point in the middle of the series has the fewest admissible neighbours,
+// N - (2*thei + 1); below k it has no k-th neighbour and the estimators return NaN.
+inline bool theiler_too_few(long long N, int k, int thei) {
+  return N < (long long)k + 2LL * thei + 1;
+}
+
+// Number of samples outside the Theiler window of sample i (the reference set of i).
+inline int theiler_admissible(int i, int N, int thei) {
+  const long long lo = std::max(0LL, (long long)i - thei);
+  const long long hi = std::min((long long)N - 1, (long long)i + thei);
+  return (int)(N - (hi - lo + 1));
+}
+
+
+// ============================================================
 // Zero-allocation counting result set for nanoflann::findNeighbors
-// Used for >1D marginals (1D marginals use SortedArray1D below)
+// Used for >1D marginals (1D marginals use SortedArray1D below).
+// Counts points j outside the Theiler window of self (j != self for thei = 0)
+// strictly inside the radius.
 // ============================================================
 template<typename T>
 struct StrictRadiusCountSet {
   using DistanceType = T;
   T      radius;
   size_t self_idx;
+  int    thei;
   size_t count = 0;
-  StrictRadiusCountSet(T r, size_t s) : radius(r), self_idx(s) {}
+  StrictRadiusCountSet(T r, size_t s, int th = 0) : radius(r), self_idx(s), thei(th) {}
   void   init()            { count = 0; }
   bool   full()      const { return false; }
   bool   addPoint(T dist, size_t idx) {
-    if (idx != self_idx && dist < radius) ++count;
+    if (dist < radius && !in_theiler_window(idx, (int)self_idx, thei)) ++count;
     return true;
   }
   T    worstDist() const { return radius; }
   void sort()            {}  // required by nanoflann ResultSet interface
 };
+
+
+// ============================================================
+// k-NN result set that skips the Theiler window of the query sample.
+// worstDist() stays at +max until k admissible points are found, so the
+// kd-tree pruning is exact for the admissible set.
+// ============================================================
+template<typename T>
+struct TheilerKNNResultSet {
+  using DistanceType = T;
+  KNNResultSet<T> inner;
+  int self, thei;
+  TheilerKNNResultSet(size_t k, int s, int th) : inner(k), self(s), thei(th) {}
+  void init(size_t* idx, T* dist) { inner.init(idx, dist); }
+  bool full() const { return inner.full(); }
+  bool addPoint(T dist, size_t idx) {
+    if (in_theiler_window(idx, self, thei)) return true;
+    return inner.addPoint(dist, idx);
+  }
+  T    worstDist() const { return inner.worstDist(); }
+  void sort()            {}
+};
+
+
+// Distance from sample i (stored at query) to its k-th nearest neighbour outside the
+// Theiler window.  idx/dist are work buffers of length >= k + 1.  For thei = 0 the
+// ordinary search (k + 1 points including i itself) is used.
+template<typename T, typename Tree>
+T kth_neighbor_dist(const Tree& tree, const T* query, int i, int k, int thei,
+                    size_t* idx, T* dist) {
+  if (thei == 0) {
+    KNNResultSet<T> rs(k + 1);
+    rs.init(idx, dist);
+    tree.findNeighbors(rs, query, SearchParameters(0, false));
+    return dist[k];
+  }
+  TheilerKNNResultSet<T> rs(k, i, thei);
+  rs.init(idx, dist);
+  tree.findNeighbors(rs, query, SearchParameters(0, false));
+  return dist[k - 1];
+}
 
 
 // ============================================================
@@ -182,6 +256,12 @@ struct SortedArray1D {
       if (r >= lo && r < hi) --cnt;
     }
     return cnt;
+  }
+
+  // countStrict for thei = 0, countTheiler otherwise.
+  int count(T v, T eps, int self, int thei) const {
+    return thei == 0 ? countStrict(v, eps, self)
+                     : countTheiler(v, eps, self, thei, (int)vals.size());
   }
 };
 
@@ -396,9 +476,14 @@ T mutual_info_Thei(T **X_ptr, T **Y_ptr, int k, int dx, int dy, int N, int Thei)
 // ============================================================
 // conditional mutual information I(X;Y|Z)
 // ============================================================
+// thei > 0: samples within the Theiler window |j - i| <= thei are excluded from the
+// k-NN search and from every count of point i.  The Frenzel-Pompe formula has no
+// sample-size term, so nothing else changes.
 template<typename T>
-T conditional_mutual_info(T **x_ptr, T **y_ptr, T **z_ptr, int k, int dx, int dy, int dz, int N) {
-  if (N <= k) return std::numeric_limits<T>::quiet_NaN();
+T conditional_mutual_info(T **x_ptr, T **y_ptr, T **z_ptr, int k, int dx, int dy, int dz, int N,
+                          int thei = 0) {
+  check_theiler(thei);
+  if (theiler_too_few(N, k, thei)) return std::numeric_limits<T>::quiet_NaN();
   T *X = *x_ptr;
   T *Y = *y_ptr;
   T *Z = *z_ptr;
@@ -447,24 +532,22 @@ T conditional_mutual_info(T **x_ptr, T **y_ptr, T **z_ptr, int k, int dx, int dy
   std::vector<T>      out_dist(k+1);
   #pragma omp for schedule(static)
   for (int i = 0; i < N; i++) {
-    // --- XYZ space kNN (Chebyshev) ---
-    KNNResultSet<T> resultSet(k+1);
-    resultSet.init(ret_index.data(), out_dist.data());
-    index_XYZ.findNeighbors(resultSet, &XYZ[(size_t)i*dxyz], SearchParameters(0, false));
-    T eps = out_dist[k];
+    // --- XYZ space kNN (Chebyshev), outside the Theiler window ---
+    T eps = kth_neighbor_dist(index_XYZ, &XYZ[(size_t)i*dxyz], i, k, thei,
+                              ret_index.data(), out_dist.data());
 
     // --- Z marginal radius count ---
     int cz;
     if (dz == 1) {
-      cz = sa_Z.countStrict(Z[i], eps, i);
+      cz = sa_Z.count(Z[i], eps, i, thei);
     } else {
-      StrictRadiusCountSet<T> rs(eps, (size_t)i);
+      StrictRadiusCountSet<T> rs(eps, (size_t)i, thei);
       idx_Z->findNeighbors(rs, &Z[(size_t)i*dz], SearchParameters(0, false));
       cz = (int)rs.count;
     }
 
     // --- YZ and XZ radius counts ---
-    StrictRadiusCountSet<T> rs_YZ(eps, (size_t)i), rs_XZ(eps, (size_t)i);
+    StrictRadiusCountSet<T> rs_YZ(eps, (size_t)i, thei), rs_XZ(eps, (size_t)i, thei);
     index_YZ.findNeighbors(rs_YZ, &YZ[(size_t)i*dyz], SearchParameters(0, false));
     index_XZ.findNeighbors(rs_XZ, &XZ[(size_t)i*dxz], SearchParameters(0, false));
     int cyz = (int)rs_YZ.count, cxz = (int)rs_XZ.count;

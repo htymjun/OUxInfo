@@ -2,7 +2,7 @@ import numpy as np
 from ._core import transfer_entropy
 
 
-def backward_transfer_entropy(x, y, tau=1, m=1, lag=1, dt=1.e0, k=5, trial=0):
+def backward_transfer_entropy(x, y, tau=1, m=1, lag=1, dt=1.e0, k=5, trial=0, Thei=0):
   """Compute backward transfer entropy from x to y.
 
   Parameters
@@ -23,6 +23,9 @@ def backward_transfer_entropy(x, y, tau=1, m=1, lag=1, dt=1.e0, k=5, trial=0):
       Number of nearest neighbors. Default 5.
   trial : int, optional
       Number of surrogate trials for significance testing. Default 0.
+  Thei : int, optional
+      Half-width of the Theiler window, in samples (>= 0): samples closer than
+      Thei + 1 steps in time are never neighbors of each other. Default 0.
 
   Returns
   -------
@@ -33,6 +36,6 @@ def backward_transfer_entropy(x, y, tau=1, m=1, lag=1, dt=1.e0, k=5, trial=0):
   y_ = y.reshape(-1,1) if y.ndim == 1 else y
   xb = np.ascontiguousarray(x_[::-1,:])
   yb = np.ascontiguousarray(y_[::-1,:])
-  BTE = transfer_entropy(xb, yb, tau=tau, m=m, lag=lag, dt=dt, k=k, trial=trial)
+  BTE = transfer_entropy(xb, yb, tau=tau, m=m, lag=lag, dt=dt, k=k, trial=trial, Thei=Thei)
   return BTE
 

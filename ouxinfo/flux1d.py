@@ -4,80 +4,80 @@ from joblib import Parallel, delayed
 from ._core import information_flow_causal_map
 
 
-def process_2d(i, data, taus, dt, k_nn):
+def process_2d(i, data, taus, dt, k_nn, thei=0):
     pair = np.ascontiguousarray(data[i:i+2, :])
-    IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True)
+    IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True, Thei=thei)
     return i, IF[1, 0], IF[0, 1], Leak[1, 0]
 
 
-def process_3d(k_idx, data, n_ifaces, taus, dt, k_nn):
+def process_3d(k_idx, data, n_ifaces, taus, dt, k_nn, thei=0):
     j_fwd_k = np.zeros(n_ifaces)
     j_bwd_k = np.zeros(n_ifaces)
     leak_k  = np.zeros(n_ifaces)
     for i in range(n_ifaces):
       pair = np.ascontiguousarray(data[k_idx, i:i+2, :])
-      IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True)
+      IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True, Thei=thei)
       j_fwd_k[i] = IF[1, 0]
       j_bwd_k[i] = IF[0, 1]
       leak_k[i]  = Leak[1, 0] # symmetric Leak[1,0] = Leak[0,1]
     return j_fwd_k, j_bwd_k, leak_k
 
 
-def process_x_3d(j, data, n_ifaces, taus, dt, k_nn):
+def process_x_3d(j, data, n_ifaces, taus, dt, k_nn, thei=0):
     j_fwd = np.zeros(n_ifaces)
     j_bwd = np.zeros(n_ifaces)
     leak  = np.zeros(n_ifaces)
     for i in range(n_ifaces):
       pair = np.ascontiguousarray(data[j, i:i+2, :])
-      IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True)
+      IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True, Thei=thei)
       j_fwd[i] = IF[1, 0]
       j_bwd[i] = IF[0, 1]
       leak[i]  = Leak[1, 0]
     return j, j_fwd, j_bwd, leak
 
 
-def process_y_3d(i, data, n_jfaces, taus, dt, k_nn):
+def process_y_3d(i, data, n_jfaces, taus, dt, k_nn, thei=0):
     j_fwd = np.zeros(n_jfaces)
     j_bwd = np.zeros(n_jfaces)
     leak  = np.zeros(n_jfaces)
     for j in range(n_jfaces):
       pair = np.ascontiguousarray(data[j:j+2, i, :])
-      IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True)
+      IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True, Thei=thei)
       j_fwd[j] = IF[1, 0]
       j_bwd[j] = IF[0, 1]
       leak[j]  = Leak[1, 0]
     return i, j_fwd, j_bwd, leak
 
 
-def process_x_4d(k_idx, data, ny, n_ifaces, taus, dt, k_nn):
+def process_x_4d(k_idx, data, ny, n_ifaces, taus, dt, k_nn, thei=0):
     j_fwd = np.zeros((ny, n_ifaces))
     j_bwd = np.zeros((ny, n_ifaces))
     leak  = np.zeros((ny, n_ifaces))
     for j in range(ny):
       for i in range(n_ifaces):
         pair = np.ascontiguousarray(data[k_idx, j, i:i+2, :])
-        IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True)
+        IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True, Thei=thei)
         j_fwd[j, i] = IF[1, 0]
         j_bwd[j, i] = IF[0, 1]
         leak[j, i]  = Leak[1, 0]
     return j_fwd, j_bwd, leak
 
 
-def process_y_4d(k_idx, data, n_jfaces, nx, taus, dt, k_nn):
+def process_y_4d(k_idx, data, n_jfaces, nx, taus, dt, k_nn, thei=0):
     j_fwd = np.zeros((n_jfaces, nx))
     j_bwd = np.zeros((n_jfaces, nx))
     leak  = np.zeros((n_jfaces, nx))
     for j in range(n_jfaces):
       for i in range(nx):
         pair = np.ascontiguousarray(data[k_idx, j:j+2, i, :])
-        IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True)
+        IF, Leak, _ = information_flow_causal_map(pair, taus, dt=dt, k=k_nn, full=True, Thei=thei)
         j_fwd[j, i] = IF[1, 0]
         j_bwd[j, i] = IF[0, 1]
         leak[j, i]  = Leak[1, 0]
     return j_fwd, j_bwd, leak
 
 
-def information_flow_1d(data, dt=1.0, tau=1, k=5, n_jobs=1):
+def information_flow_1d(data, dt=1.0, tau=1, k=5, n_jobs=1, Thei=0):
     """
     Compute directed information flux across interfaces of a 1D spatial grid.
     For each neighboring cell interface i+½, evaluates both directional
@@ -95,6 +95,9 @@ def information_flow_1d(data, dt=1.0, tau=1, k=5, n_jobs=1):
         Number of nearest neighbours for the KSG estimator. Default 5.
     n_jobs : int, optional
         Number of parallel jobs (joblib). Default 1.
+    Thei : int, optional
+        Half-width of the Theiler window, in samples (>= 0), passed to
+        information_flow_causal_map. Default 0.
     Returns
     -------
     dict
@@ -124,7 +127,7 @@ def information_flow_1d(data, dt=1.0, tau=1, k=5, n_jobs=1):
 
     if data.ndim == 2:
       results = Parallel(n_jobs=n_jobs)(
-        delayed(process_2d)(i, data, taus, dt, k) for i in tqdm(range(n_ifaces))
+        delayed(process_2d)(i, data, taus, dt, k, Thei) for i in tqdm(range(n_ifaces))
       )
       for i, jf, jb, l in tqdm(results, total=n_ifaces, desc="Processing 2D"):
         J_fwd[i] = jf # cell i   → cell i+1
@@ -132,7 +135,7 @@ def information_flow_1d(data, dt=1.0, tau=1, k=5, n_jobs=1):
         Leak[i]  = l
     else:
       results = Parallel(n_jobs=n_jobs)(
-        delayed(process_3d)(k_idx, data, n_ifaces, taus, dt, k) for k_idx in tqdm(range(nz))
+        delayed(process_3d)(k_idx, data, n_ifaces, taus, dt, k, Thei) for k_idx in tqdm(range(nz))
       )
       for jf, jb, l in tqdm(results, total=nz, desc="Processing 3D"):
         J_fwd += jf
@@ -150,7 +153,7 @@ def information_flow_1d(data, dt=1.0, tau=1, k=5, n_jobs=1):
     }
 
 
-def information_flow_2d(data, dt=1.0, tau=1, k=5, n_jobs=1, x1=None, x2=None):
+def information_flow_2d(data, dt=1.0, tau=1, k=5, n_jobs=1, x1=None, x2=None, Thei=0):
     """
     Compute directed information flux across interfaces of a 2D spatial grid.
     For each neighboring cell interface i+½ and j+½, evaluates both directional
@@ -168,6 +171,9 @@ def information_flow_2d(data, dt=1.0, tau=1, k=5, n_jobs=1, x1=None, x2=None):
         Number of nearest neighbours for the KSG estimator. Default 5.
     n_jobs : int, optional
         Number of parallel jobs (joblib). Default 1.
+    Thei : int, optional
+        Half-width of the Theiler window, in samples (>= 0), passed to
+        information_flow_causal_map. Default 0.
     Returns
     -------
     dict
@@ -208,7 +214,7 @@ def information_flow_2d(data, dt=1.0, tau=1, k=5, n_jobs=1, x1=None, x2=None):
     if data.ndim == 3:
       # X direction flux (parallel over y-axis)
       results_x = Parallel(n_jobs=n_jobs)(
-        delayed(process_x_3d)(j, data, n_ifaces, taus, dt, k) for j in tqdm(range(ny), desc="X-flux 3D")
+        delayed(process_x_3d)(j, data, n_ifaces, taus, dt, k, Thei) for j in tqdm(range(ny), desc="X-flux 3D")
       )
       for j, jf, jb, lk in results_x:
         Jx_fwd[j, :] = jf
@@ -216,7 +222,7 @@ def information_flow_2d(data, dt=1.0, tau=1, k=5, n_jobs=1, x1=None, x2=None):
         Leakx[j, :]  = lk
       # Y direction flux (parallel over x-axis)
       results_y = Parallel(n_jobs=n_jobs)(
-        delayed(process_y_3d)(i, data, n_jfaces, taus, dt, k) for i in tqdm(range(nx), desc="Y-flux 3D")
+        delayed(process_y_3d)(i, data, n_jfaces, taus, dt, k, Thei) for i in tqdm(range(nx), desc="Y-flux 3D")
       )
       for i, jf, jb, lk in results_y:
         Jy_fwd[:, i] = jf
@@ -225,7 +231,7 @@ def information_flow_2d(data, dt=1.0, tau=1, k=5, n_jobs=1, x1=None, x2=None):
     else: # data.ndim == 4
       # X direction flux (parallel over z-axis/ensemble)
       results_x = Parallel(n_jobs=n_jobs)(
-        delayed(process_x_4d)(k_idx, data, ny, n_ifaces, taus, dt, k) for k_idx in tqdm(range(nz), desc="X-flux 4D")
+        delayed(process_x_4d)(k_idx, data, ny, n_ifaces, taus, dt, k, Thei) for k_idx in tqdm(range(nz), desc="X-flux 4D")
       )
       for jf, jb, lk in results_x:
         Jx_fwd += jf
@@ -236,7 +242,7 @@ def information_flow_2d(data, dt=1.0, tau=1, k=5, n_jobs=1, x1=None, x2=None):
       Leakx  /= nz
       # Y direction flux (parallel over z-axis/ensemble)
       results_y = Parallel(n_jobs=n_jobs)(
-        delayed(process_y_4d)(k_idx, data, n_jfaces, nx, taus, dt, k) for k_idx in tqdm(range(nz), desc="Y-flux 4D")
+        delayed(process_y_4d)(k_idx, data, n_jfaces, nx, taus, dt, k, Thei) for k_idx in tqdm(range(nz), desc="Y-flux 4D")
       )
       for jf, jb, lk in results_y:
         Jy_fwd += jf
