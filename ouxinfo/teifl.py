@@ -7,7 +7,8 @@ from ._core import information_flow_causal_map
 from .backwardTE import backward_transfer_entropy
 
 
-def TEIFL(X, tau=1, dt=1.e0, lag=1, max_m=10, tol=0.01e0, k=5, n_threads=1, result_dir='.', multi=False):
+def TEIFL(X, tau=1, dt=1.e0, lag=1, max_m=10, tol=0.01e0, k=5, n_threads=1, result_dir='.', multi=False,
+          Thei=0):
   """Compute transfer entropy, information flow, and leak for a multivariate time series.
 
   Computes single-step transfer entropy (sTE), optionally multi-step TE (mTE) and
@@ -36,6 +37,10 @@ def TEIFL(X, tau=1, dt=1.e0, lag=1, max_m=10, tol=0.01e0, k=5, n_threads=1, resu
       Directory to save the result file. Default '.'.
   multi : bool, optional
       If True, also compute mTE and bTE. Default False.
+  Thei : int, optional
+      Half-width of the Theiler window, in samples (>= 0): samples closer than
+      Thei + 1 steps in time are never neighbors of each other. Default 0.
+      Used by every TE, bTE and IF estimate.
 
   Returns
   -------
@@ -57,7 +62,7 @@ def TEIFL(X, tau=1, dt=1.e0, lag=1, max_m=10, tol=0.01e0, k=5, n_threads=1, resu
   # single-time step transfer entropy
   print("calc single-time step transfer entropy")
   t_start = time.time()
-  sTE = transfer_entropy_causal_map(X, taus, dt=dt, k=k, n_threads=n_threads)
+  sTE = transfer_entropy_causal_map(X, taus, dt=dt, k=k, n_threads=n_threads, Thei=Thei)
   t_end = time.time()
   print("Elapsed time:", t_end - t_start, " [s]")
   if multi is True:
@@ -80,7 +85,7 @@ def TEIFL(X, tau=1, dt=1.e0, lag=1, max_m=10, tol=0.01e0, k=5, n_threads=1, resu
           # forward multi-time step transfer entropy
           prev_tmp = sTE[j,i]
           for m in range(2, max_m+1):
-            tmp = transfer_entropy(xi_, xj_, tau=tau, m=m, lag=lag, dt=dt, k=k)
+            tmp = transfer_entropy(xi_, xj_, tau=tau, m=m, lag=lag, dt=dt, k=k, Thei=Thei)
             mTE[j,i]  = tmp
             mmap[j,i] = m   # the embedding used for mTE[j,i] and bTE[j,i]
             if prev_tmp > 1e-10:
@@ -89,13 +94,14 @@ def TEIFL(X, tau=1, dt=1.e0, lag=1, max_m=10, tol=0.01e0, k=5, n_threads=1, resu
                 break
             prev_tmp  = tmp
           # backward multi-time step transfer entropy
-          bTE[j,i] = backward_transfer_entropy(xi_, xj_, tau=tau, m=m, lag=lag, dt=dt, k=k)
+          bTE[j,i] = backward_transfer_entropy(xi_, xj_, tau=tau, m=m, lag=lag, dt=dt, k=k, Thei=Thei)
     t_end = time.time()
     print("Elapsed time:", t_end - t_start, " [s]")
   # information flow
   print("calc information flow")
   t_start = time.time()
-  IF, Leak, dI = information_flow_causal_map(X, taus, dt=dt, k=k, n_threads=n_threads, full=True)
+  IF, Leak, dI = information_flow_causal_map(X, taus, dt=dt, k=k, n_threads=n_threads, full=True,
+                                             Thei=Thei)
   t_end = time.time()
   print("Elapsed time:", t_end - t_start, " [s]")
   os.makedirs(result_dir, exist_ok=True)

@@ -46,7 +46,7 @@ All estimators use k-nearest-neighbor (KSG/Kozachenko-Leonenko) methods with a C
 | Header | Algorithm |
 |---|---|
 | `shannon_entropy.hpp` | Kozachenko-Leonenko entropy |
-| `mutual_information.hpp` | Kraskov MI (Type 1) and CMI |
+| `mutual_information.hpp` | Kraskov MI (Type 1) and CMI; LNC MI (Gao et al. 2015, KSG type 2 + local PCA correction) |
 | `kullback_leibler_divergence.hpp` | Pérez-Cruz KL divergence |
 
 `ouxinfo.cpp` also implements transfer entropy, information flow, backward transfer entropy, and multivariate causal maps, then exposes everything to Python via **pybind11** as the `_core` module.

@@ -1,9 +1,12 @@
 [build-system]
-requires = ["setuptools", "pybind11"]
+requires = ["setuptools", "pybind11>=2.13"]  # 2.13: py::mod_gil_not_used (free-threading)
 build-backend = "setuptools.build_meta"
 
 [tool.cibuildwheel]
-build = "cp312-* cp313-*"
+# cp313t / cp314t: free-threaded (no-GIL) CPython. cp314t is built by default;
+# cp313t (experimental in 3.13) needs the cpython-freethreading opt-in below.
+build = "cp312-* cp313-* cp313t-* cp314-* cp314t-*"
+enable = ["cpython-freethreading"]
 skip = "pp* *-musllinux*"
 test-requires = ["pytest", "numpy", "scipy"]
 test-command = "pytest {project}/tests/ -v"
