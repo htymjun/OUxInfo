@@ -61,7 +61,7 @@ def test_te_causal_map_mixed_tau_only_short_pairs_nan():
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="uses RLIMIT_AS")
 @pytest.mark.skipif("asan" in os.environ.get("LD_PRELOAD", ""),
                     reason="AddressSanitizer needs an unlimited address space")
-def test_te_causal_map_out_of_memory_raises_memoryerror():
+def test_te_causal_map_out_of_memory_raises_memoryerror(tmp_path):
     # The per-thread history buffer needs Neff * m * 8 bytes ~ 8 GB here; with the
     # address space capped at 3 GB the allocation fails.  The process must survive
     # and raise MemoryError (it used to abort in std::terminate).
@@ -75,7 +75,13 @@ def test_te_causal_map_out_of_memory_raises_memoryerror():
         except MemoryError:
             print("MemoryError")
     """)
+    # Import the same ouxinfo as this process: `python -c` puts the working directory first
+    # on sys.path, and from the repository root that is the source tree, which has no
+    # compiled _core when the package was installed as a wheel (CI).
+    pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(ox.__file__)))
+    env = {**os.environ, "OMP_NUM_THREADS": "1",
+           "PYTHONPATH": os.pathsep.join(filter(None, [pkg_root, os.environ.get("PYTHONPATH")]))}
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                         env={**os.environ, "OMP_NUM_THREADS": "1"}, timeout=300)
+                         env=env, cwd=tmp_path, timeout=300)
     assert res.returncode == 0, res.stderr[-2000:]
     assert res.stdout.strip() == "MemoryError"
